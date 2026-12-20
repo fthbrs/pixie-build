@@ -1,0 +1,1600 @@
+Index: app/src/main/python/pixie_android/bridge.py
+===================================================================
+--- app/src/main/python/pixie_android/bridge.py
++++ app/src/main/python/pixie_android/bridge.py
+@@ -10,11 +10,14 @@
+ 
+ import asyncio
+ import logging
+ import os
++import re
++import tempfile
+ import threading
+ import time
+ import traceback
++import types
+ from typing import Any, Callable, Dict, List, Optional
+ 
+ logger = logging.getLogger("PIXIE_SCAN")
+ 
+@@ -102,9 +105,15 @@
+ # Global active session state (protected by _OP_LOCK)
+ _active_session = None
+ _active_session_meta: Dict[str, Any] = {}
+ 
++# The WPS PIN-sweep campaign currently running, if any. Written on the
++# pixie-py-loop thread, read by cancel_pin_sweep() from any thread: a plain
++# attribute write + the campaign's own ``stopped`` flag are the whole
++# cross-thread contract (``request_stop()`` is a synchronous flag set).
++_active_sweep = None
+ 
++
+ def _safe_run(coro, timeout: Optional[float] = None):
+     return _WORKER.run_coro(coro, timeout=timeout)
+ 
+ 
+@@ -163,12 +172,256 @@
+         out.append(clean)
+     return out
+ 
+ 
++# --------------------------------------------------------------------------
++# Sequential (two-halves) PIN sweep, driven by wifit3's WpsCampaign.
++#
++# The campaign expects a WlanArray (select_iface / lease / access_points).
++# The live USB session owns exactly one WlanInterface, so the adapter below
++# is a one-card array of one, mirroring wifit3.wlan.Lease semantics on top of
++# the same iface calls pixie.live._verify_pin already uses successfully
++# (set_channel -> enable_rx_acks -> set_fake_mac ... clear/disable on exit).
++# --------------------------------------------------------------------------
++
++_RICH_TAG_RE = re.compile(r"\[[^\[\]]{0,40}\]")
++_DIGITS_8_RE = re.compile(r"\b\d{8}\b")
++_DIGITS_4_RE = re.compile(r"\b\d{4}\b")
++
++
++def _strip_rich(text: str) -> str:
++    """Remove rich markup tags from a campaign log line (keeping escaped \\[..\\] text)."""
++    text = text.replace("\\[", "\x00").replace("\\]", "\x01")
++    text = _RICH_TAG_RE.sub("", text)
++    return text.replace("\x00", "[").replace("\x01", "]")
++
++
++class _SweepLogAdapter:
++    """Campaign ``log`` callable: rich-markup-free, PIN-redacted, throttled.
++
++    The campaign emits one line per PIN attempt; forwarding all of them would
++    flood the Java log (and print every candidate PIN, which this app never
++    does). Only significant lines (locks, first-half verdicts, errors,
++    resume notices) pass through immediately; the rest is summarized by the
++    periodic ``[sweep]`` progress line in ``_run_sweep``.
++    """
++
++    _IMPORTANT = (
++        "first half OK",
++        "first half wrong, resuming",
++        "locked",
++        "soft-lock",
++        "No ACK from AP",
++        "campaign error",
++        "re-verifying",
++        "verified",
++        "resumed campaign",
++        "OUI-matching",
++        "PIN no longer valid",
++        "second half changed",
++    )
++
++    def __init__(self, ui: "_BridgeUI") -> None:
++        self._ui = ui
++        self._count = 0
++        self._last = ""
++
++    def __call__(self, msg: str) -> None:
++        clean = _strip_rich(str(msg)).strip()
++        if not clean:
++            return
++        clean = _DIGITS_8_RE.sub("********", clean)
++        clean = _DIGITS_4_RE.sub("****", clean)
++        self._count += 1
++        if not any(marker in clean for marker in self._IMPORTANT) and self._count % 100 != 0:
++            return
++        if clean != self._last:
++            self._last = clean
++            self._ui.info(clean)
++
++
++class _AndroidLease:
++    """One-card equivalent of wifit3.wlan.Lease (acquire/release/rearm/mac)."""
++
++    def __init__(self, iface, channel=None, fake_mac=None, bssid=None, ack_tally=False) -> None:
++        self.iface = iface
++        self._channel = channel
++        self._fake_mac = fake_mac
++        self._bssid = bssid
++        self._ack_tally = bool(ack_tally)
++        self._orig_channel: Optional[int] = None
++        self._mac: Optional[str] = None
++        self._armed = False
++
++    @property
++    def mac(self) -> Optional[str]:
++        """The forged MAC (colon string) the interface is ACKing as, or the requested one."""
++        return self._mac
++
++    async def _arm(self, fake_mac) -> None:
++        from wifit3.dot11.mac import mac_to_str
++
++        requested = mac_to_str(fake_mac) if fake_mac is not None else None
++        armed = await self.iface.set_fake_mac(requested, self._bssid)
++        self._armed = armed is not None
++        self._mac = armed or requested
++
++    async def _disarm(self) -> None:
++        if self._armed:
++            try:
++                await self.iface.clear_fake_mac()
++            except Exception:
++                pass
++        self._armed = False
++        self._mac = None
++
++    async def acquire(self):
++        self._orig_channel = getattr(self.iface, "current_channel", None)
++        if self._channel is not None:
++            await self.iface.set_channel(self._channel)
++        if self._fake_mac is not None:
++            await self._arm(self._fake_mac)
++        if self._ack_tally:
++            await self.iface.enable_rx_acks()
++        return self.iface
++
++    async def release(self) -> None:
++        try:
++            if self._ack_tally:
++                try:
++                    await self.iface.disable_rx_acks()
++                except Exception:
++                    pass
++            await self._disarm()
++            if self._channel is not None and self._orig_channel is not None:
++                try:
++                    await self.iface.set_channel(self._orig_channel)
++                except Exception:
++                    pass
++        finally:
++            self._mac = None
++            self._armed = False
++
++    async def rearm(self, fake_mac, bssid=None):
++        if bssid is not None:
++            self._bssid = bssid
++        await self._disarm()
++        await self._arm(fake_mac)
++        self._fake_mac = fake_mac
++        return self._mac
++
++    async def __aenter__(self):
++        return await self.acquire()
++
++    async def __aexit__(self, *exc) -> bool:
++        await self.release()
++        return False
++
++
++class _AndroidArray:
++    """One-card stand-in for WlanArray, exposing what WpsCampaign touches."""
++
++    def __init__(self, iface, target) -> None:
++        self._iface = iface
++        self._target = target
++        # _beacon_locked() reads wps_locked from here; the beacon lock bit is
++        # re-read only from scans later, so start unlocked and rely on the
++        # registrar's config-error 15 (Setup Locked) + soft-lock backoff.
++        self.access_points = {
++            (target.bssid or "").lower(): types.SimpleNamespace(wps_locked=False)
++        }
++
++    def select_iface(self, channel: int):
++        channels = list(getattr(self._iface, "supported_channels", []) or [])
++        if channels and channel and channel not in channels:
++            return None
++        return self._iface
++
++    def lease(self, channel=None, fake_mac=None, bssid=None, ack_tally=False, iface=None):
++        return _AndroidLease(
++            iface or self._iface,
++            channel=channel,
++            fake_mac=fake_mac,
++            bssid=bssid,
++            ack_tally=ack_tally,
++        )
++
++    # Lease bookkeeping the real array does for its sink; a single card has
++    # no pool ingest to register against, so these are pass-throughs.
++    def register_own_mac(self, mac):
++        return mac
++
++    def unregister_own_mac(self, mac) -> None:
++        return None
++
++
++async def _run_sweep(campaign, ui: "_BridgeUI") -> None:
++    """Runs on the pixie-py-loop thread: start the campaign and poll it,
++    streaming one ``[sweep]`` progress line every ~10 s until it ends."""
++    global _active_sweep
++    _active_sweep = campaign
++    try:
++        if not campaign.run():
++            raise RuntimeError("another campaign already owns the radio")
++        task = campaign._task
++        while task is not None and not task.done():
++            done, _pending = await asyncio.wait({task}, timeout=10.0)
++            if done:
++                break
++            st = campaign.state
++            try:
++                eta = campaign.eta_seconds
++            except Exception:
++                eta = None
++            eta_txt = f"{eta:.0f}s" if eta else "?"
++            if st.phase == "second_half":
++                progress = f"{st.p2_index}/1000 second-half"
++            elif st.phase == "common":
++                progress = f"common {st.tested} tested"
++            else:
++                progress = f"{st.tested}/11000"
++            extra = ""
++            if campaign.status == "locked":
++                extra = f" lock remaining {campaign.lock_remaining_seconds:.0f}s"
++            ui.info(
++                f"[sweep] {campaign.status} phase={st.phase} progress={progress} "
++                f"attempts={st.attempts} ETA~{eta_txt}{extra}"
++            )
++        if task is not None:
++            try:
++                await task
++            except asyncio.CancelledError:
++                pass
++    finally:
++        if _active_sweep is campaign:
++            _active_sweep = None
++
++
++def cancel_pin_sweep() -> Dict[str, Any]:
++    """Cooperatively stops a running PIN sweep (thread-safe, non-blocking).
++
++    The campaign notices within one registrar recv window (its ``should_stop``
++    callback) and saves its resume state in teardown, so the sweep can be
++    restarted later exactly where it stopped.
++    """
++    campaign = _active_sweep
++    if campaign is not None:
++        try:
++            campaign.request_stop()
++        except Exception as exc:  # never let a stop request fail the UI
++            logger.warning("PIXIE_SCAN: cancel_pin_sweep error: %s", exc)
++    return {"ok": True, "running": campaign is not None}
++
++
+ def _close_active_unlocked() -> None:
+     """Tear down active Python session FIRST, then wrapped libusb fd."""
+     global _active_session, _active_session_meta
+     _SCAN_CANCEL_EVENT.set()
++    if _active_sweep is not None:
++        try:
++            _active_sweep.request_stop()
++        except Exception:
++            pass
+     session = _active_session
+     _active_session = None
+     _active_session_meta = {}
+     if session is not None:
+@@ -453,8 +706,165 @@
+                 "traceback": tb,
+             }
+ 
+ 
++def pin_sweep(
++    bssid: str,
++    ssid: str,
++    channel: int,
++    wps_version: str = "1.0",
++    encryption: str = "WPA2",
++    state_dir: str = "",
++    on_log: Optional[Callable[[str], None]] = None,
++    channel_source: str = "scan",
++) -> Dict[str, Any]:
++    """Sequential WPS PIN sweep (common PINs -> first half -> second half).
++
++    Drives wifit3's ``WpsCampaign`` on the one USB session. The sweep is
++    resumable: its state file lives under ``state_dir`` (the app-private
++    files dir, passed by Java) and is checkpointed every few attempts, so
++    stopping and restarting continues where the last run left off. It can
++    take hours; call ``cancel_pin_sweep()`` from another thread to stop it.
++    Blocks the calling (Java engine) thread for the whole sweep, exactly
++    like a long scan -- there is only one engine thread by design.
++    """
++    global _active_session
++    ui = _BridgeUI(callback=on_log)
++    started = time.monotonic()
++
++    def _fail(status_code: str, detail: str, tested: int = 0, attempts: int = 0) -> Dict[str, Any]:
++        return {
++            "ok": False,
++            "pin_ok": False,
++            "attempted": attempts > 0 or tested > 0,
++            "pin": None,
++            "psk": None,
++            "ssid": ssid,
++            "tested": int(tested),
++            "attempts": int(attempts),
++            "phase": "",
++            "first_half": None,
++            "status": "",
++            "fail_reason": "",
++            "eta_seconds": 0.0,
++            "elapsed_s": round(time.monotonic() - started, 3),
++            "detail": detail,
++            "status_code": status_code,
++            "logs": ui.logs,
++            "error": detail,
++        }
++
++    with _OP_LOCK:
++        try:
++            if _active_session is None:
++                return _fail("session_not_open", "Adapter session not open")
++            if not isinstance(channel, int) or isinstance(channel, bool) or channel < 1 or channel > 14:
++                return _fail(
++                    "invalid_channel",
++                    f"Unknown or invalid channel ({channel}) for {bssid}; rescan or specify channel 1-14",
++                )
++            if not (ssid or "").strip():
++                return _fail("hidden_ssid", "Hidden SSID: cannot associate for a PIN sweep")
++
++            # The campaign persists its .run resume file under Config.captures_dir.
++            sweep_dir = state_dir or os.path.join(tempfile.gettempdir(), "wps_sweep")
++            os.makedirs(sweep_dir, exist_ok=True)
++
++            from wifit3.persist.config import Config
++
++            Config.captures_dir = str(sweep_dir)
++
++            from wifit3.campaigns.pin import WpsCampaign
++
++            target = types.SimpleNamespace(
++                bssid=(bssid or "").lower(),
++                ssid=ssid,
++                channel=int(channel),
++                wps_version=(wps_version or "1.0"),
++                encryption=encryption or "WPA2",
++                wps=True,
++                wps_locked=False,
++                is_hidden=False,
++            )
++            logger.info(
++                "PIXIE_SCAN: pin_sweep target bssid=%s channel=%d source=%s dir=%s",
++                bssid,
++                channel,
++                channel_source,
++                sweep_dir,
++            )
++            ui.info(
++                f"pin sweep target {bssid} on channel {channel} (source: {channel_source}); "
++                "common PINs, then first half, then second half -- resumable after Stop"
++            )
++
++            array = _AndroidArray(_active_session.iface, target)
++            campaign = WpsCampaign(array, target, log=_SweepLogAdapter(ui), attempt_delay=0.0)
++            # The campaign would also try one inline PixieDust search through a
++            # process pool, which Chaquopy/Android cannot provide reliably.
++            # This mode is the online sweep; PixieDust stays the separate mode.
++            campaign._pixie_tried = True
++
++            _safe_run(_run_sweep(campaign, ui))
++
++            st = campaign.state
++            pin = st.found_pin
++            psk = st.found_psk
++            logs = _redact_secrets(ui.logs, pin=pin, psk=psk)
++
++            if pin:
++                status_code = "psk_ok" if psk else "pin_ok_no_credential"
++                detail = (
++                    "PIN and PSK recovered by the sweep."
++                    if psk
++                    else "PIN recovered by the sweep, but the AP returned no PSK."
++                )
++            elif campaign.stopped:
++                status_code = "cancelled"
++                detail = "Sweep stopped by the user; progress is saved, restart to resume."
++            elif campaign.status == "failed":
++                status_code = "failed"
++                detail = campaign.fail_reason or "PIN sweep exhausted without finding the PIN."
++            elif campaign.status == "error":
++                status_code = "error"
++                detail = campaign.fail_reason or "PIN sweep ended with an internal error."
++            else:
++                status_code = campaign.status or "failed"
++                detail = campaign.fail_reason or "PIN sweep ended without finding the PIN."
++
++            try:
++                eta = campaign.eta_seconds
++            except Exception:
++                eta = None
++
++            return {
++                "ok": bool(pin),
++                "pin_ok": bool(pin),
++                "attempted": bool(st.attempts or st.tested),
++                "pin": pin,
++                "psk": psk,
++                "ssid": ssid,
++                "tested": int(st.tested),
++                "attempts": int(st.attempts),
++                "phase": st.phase or "",
++                "first_half": st.first_half,
++                "status": campaign.status or "",
++                "fail_reason": campaign.fail_reason or "",
++                "eta_seconds": float(eta) if eta else 0.0,
++                "elapsed_s": round(time.monotonic() - started, 3),
++                "detail": detail,
++                "status_code": status_code,
++                "logs": logs,
++                "error": None if pin else detail,
++            }
++        except BaseException as exc:
++            tb = traceback.format_exc()
++            logger.error("PIXIE_SCAN: pin_sweep() failed: %s\n%s", exc, tb)
++            out = _fail("internal_error", str(exc))
++            out["traceback"] = tb
++            return out
++
++
+ def capture(
+     bssid: str,
+     ssid: str,
+     channel: int,
+Index: app/src/main/java/ma/pixiedust/app/core/Data.java
+===================================================================
+--- app/src/main/java/ma/pixiedust/app/core/Data.java
++++ app/src/main/java/ma/pixiedust/app/core/Data.java
+@@ -165,8 +165,37 @@
+         public boolean engineError;
+         public String error;
+     }
+ 
++    /** Result of one sequential PIN sweep (common -> first half -> second half). */
++    public static final class SweepOutcome {
++        public boolean ok;
++        public boolean pinOk;
++        public boolean attempted;
++        public String pin;
++        public String psk;
++        public String ssid = "";
++        public int tested;
++        public int attempts;
++        public String phase = "";
++        public String firstHalf;
++        public String status = "";
++        public String failReason = "";
++        public float etaSeconds;
++        public float elapsedS;
++        public String detail = "";
++        public String statusCode = "";
++        public String error;
++
++        public boolean hasPin() {
++            return pin != null && !pin.trim().isEmpty();
++        }
++
++        public boolean hasPsk() {
++            return psk != null && !psk.trim().isEmpty();
++        }
++    }
++
+     /** One captured WPA 4-way handshake, saved as a .pcap file. */
+     public static final class Handshake {
+         public boolean ok;
+         /** True only when wifit3's crackability check found a real pair. */
+Index: app/src/main/java/ma/pixiedust/app/core/Bridge.java
+===================================================================
+--- app/src/main/java/ma/pixiedust/app/core/Bridge.java
++++ app/src/main/java/ma/pixiedust/app/core/Bridge.java
+@@ -13,8 +13,9 @@
+ import ma.pixiedust.app.core.Data.Crack;
+ import ma.pixiedust.app.core.Data.DriverOverride;
+ import ma.pixiedust.app.core.Data.DriverStep;
+ import ma.pixiedust.app.core.Data.ScanOutcome;
++import ma.pixiedust.app.core.Data.SweepOutcome;
+ import ma.pixiedust.app.core.Data.Verify;
+ 
+ /**
+  * Thin, blocking wrapper around the Python engine ({@code pixie_android.bridge}).
+@@ -311,8 +312,59 @@
+         }
+         return verify;
+     }
+ 
++    // ------------------------------------------------------------ PIN sweep
++
++    /**
++     * Sequential two-halves PIN sweep. BLOCKS until the sweep finishes, is
++     * exhausted, fails, or is stopped via {@link #cancelPinSweep()} from any
++     * thread. Progress arrives through {@code sink} as ordinary log lines.
++     */
++    public SweepOutcome pinSweep(String bssid, String ssid, int channel, String wpsVersion,
++                                 String encryption, String stateDir,
++                                 String channelSource, LogSink sink) {
++        PyObject res = module().callAttr(
++                "pin_sweep",
++                bssid,
++                ssid,
++                channel,
++                wpsVersion == null || wpsVersion.isEmpty() ? "1.0" : wpsVersion,
++                encryption == null || encryption.isEmpty() ? "WPA2" : encryption,
++                stateDir == null ? "" : stateDir,
++                callback(sink),
++                channelSource);
++        SweepOutcome out = new SweepOutcome();
++        out.ok = bool(res.callAttr("get", "ok"));
++        out.pinOk = bool(res.callAttr("get", "pin_ok"));
++        out.attempted = bool(res.callAttr("get", "attempted"));
++        out.pin = str(res.callAttr("get", "pin"));
++        out.psk = str(res.callAttr("get", "psk"));
++        String outSsid = str(res.callAttr("get", "ssid"));
++        out.ssid = outSsid == null ? ssid : outSsid;
++        out.tested = intOr(res.callAttr("get", "tested"), 0);
++        out.attempts = intOr(res.callAttr("get", "attempts"), 0);
++        out.phase = orEmpty(str(res.callAttr("get", "phase")));
++        out.firstHalf = str(res.callAttr("get", "first_half"));
++        out.status = orEmpty(str(res.callAttr("get", "status")));
++        out.failReason = orEmpty(str(res.callAttr("get", "fail_reason")));
++        out.etaSeconds = floatOr(res.callAttr("get", "eta_seconds"), 0f);
++        out.elapsedS = floatOr(res.callAttr("get", "elapsed_s"), 0f);
++        out.detail = orEmpty(str(res.callAttr("get", "detail")));
++        out.statusCode = orEmpty(str(res.callAttr("get", "status_code")));
++        out.error = str(res.callAttr("get", "error"));
++        return out;
++    }
++
++    /** Cooperative stop for a running sweep; safe to call from the UI thread. */
++    public void cancelPinSweep() {
++        try {
++            module().callAttr("cancel_pin_sweep");
++        } catch (Throwable ignored) {
++            // No sweep running (or Python never started): nothing to stop.
++        }
++    }
++
+     // --------------------------------------------------------------- driver test
+ 
+     public List<DriverStep> testDriver(int fd, int vid, int pid, String nativeLibDir,
+                                        DriverOverride override) {
+Index: app/src/main/java/ma/pixiedust/app/core/Repo.java
+===================================================================
+--- app/src/main/java/ma/pixiedust/app/core/Repo.java
++++ app/src/main/java/ma/pixiedust/app/core/Repo.java
+@@ -40,8 +40,9 @@
+ import ma.pixiedust.app.core.Data.DriverOverride;
+ import ma.pixiedust.app.core.Data.DriverStep;
+ import ma.pixiedust.app.core.Data.ScanOutcome;
+ import ma.pixiedust.app.core.Data.Stage;
++import ma.pixiedust.app.core.Data.SweepOutcome;
+ import ma.pixiedust.app.core.Data.Verify;
+ import ma.pixiedust.app.usb.UsbOtg;
+ 
+ /**
+@@ -95,8 +96,9 @@
+     public volatile PixieError error;
+     public volatile Capture capture;
+     public volatile Crack crack;
+     public volatile Verify verify;
++    public volatile SweepOutcome sweep;
+     public volatile String adapterDescription = "";
+     public volatile ScanOutcome lastScan;
+     public volatile AccessPoint target;
+     public volatile int countdown = 30;
+@@ -309,8 +311,9 @@
+         logs.clear();
+         capture = null;
+         crack = null;
+         verify = null;
++        sweep = null;
+         error = null;
+         fire();
+ 
+         Future<?> task = engine.submit(() -> {
+@@ -470,8 +473,135 @@
+         });
+         running = task;
+     }
+ 
++    /**
++     * Sequential PIN sweep (common PINs -&gt; first half -&gt; second half) on one
++     * target. Resumable: progress is checkpointed by the Python campaign, so
++     * Stop (or a crash) and a later start continue where this run left off.
++     * Can run for hours; keep the adapter plugged in. The found PIN/PSK are
++     * published into {@link #crack}/{@link #verify} so the existing attack and
++     * result screens render a sweep exactly like a Pixie Dust run.
++     */
++    public void startPinSweep(AccessPoint accessPoint) {
++        if (accessPoint == null) {
++            return;
++        }
++        cancelCurrent();
++        target = accessPoint;
++        attacking = true;
++        stage = Stage.USB;
++        logs.clear();
++        capture = null;
++        crack = null;
++        verify = null;
++        sweep = null;
++        error = null;
++        fire();
++
++        Future<?> task = engine.submit(() -> {
++            try {
++                if (accessPoint.channel < 1 || accessPoint.channel > 14) {
++                    String msg = "Invalid or unknown channel (" + accessPoint.channel + ").";
++                    SweepOutcome failed = new SweepOutcome();
++                    failed.detail = msg;
++                    failed.statusCode = "invalid_channel";
++                    failed.error = msg;
++                    sweep = failed;
++                    error = PixieError.of(PixieError.Kind.INTERNAL, msg);
++                    setStage(Stage.FAILED);
++                    return;
++                }
++                addLog("PIN sweep: " + accessPoint.displayName("(hidden)")
++                        + "  " + accessPoint.bssid + "  ch " + accessPoint.channel);
++                addLog("Trying the common PINs first, then both PIN halves in order. "
++                        + "This can take hours, may trip the router's WPS lockout, "
++                        + "and resumes after Stop.");
++                setStage(Stage.USB);
++                if (!sessionOpen || !usb.hasConnection()) {
++                    if (!connectAdapter(null, true)) {
++                        setStage(Stage.FAILED);
++                        return;
++                    }
++                }
++                addLog("Adapter ready: " + adapterDescription);
++                setStage(Stage.VERIFY);
++                lastChannelSource = "scan";
++
++                SweepOutcome outcome = bridge.pinSweep(
++                        accessPoint.bssid,
++                        accessPoint.ssid,
++                        accessPoint.channel,
++                        accessPoint.wpsVersion,
++                        accessPoint.encryption,
++                        sweepStateDir(),
++                        lastChannelSource,
++                        line -> handleStreamedLog(line, null, null));
++                sweep = outcome;
++                scrubSecrets(outcome.pin, outcome.psk);
++
++                // Publish into the shared crack/verify slots for the result screen.
++                Verify result = new Verify();
++                result.ok = outcome.hasPsk();
++                result.pinOk = outcome.pinOk;
++                result.attempted = outcome.attempted;
++                result.pin = outcome.pin == null ? "" : outcome.pin;
++                result.psk = outcome.psk;
++                result.ssid = outcome.ssid;
++                result.detail = outcome.detail;
++                result.statusCode = outcome.statusCode;
++                result.flow = "pin_sweep";
++                result.stage = "sweep";
++                verify = result;
++
++                if (outcome.hasPin()) {
++                    Crack found = new Crack();
++                    found.ok = true;
++                    found.pin = outcome.pin;
++                    found.firstHalf = outcome.firstHalf;
++                    found.mode = "pin_sweep";
++                    found.engine = "wps_campaign";
++                    found.seconds = outcome.elapsedS;
++                    crack = found;
++                    recordCredentials(accessPoint, outcome.pin, outcome.psk);
++                    error = null;
++                    addLog("PIN sweep found the PIN after " + outcome.tested
++                            + " tested attempt(s) in " + seconds(outcome.elapsedS) + "."
++                            + (outcome.hasPsk() ? " The PSK was returned." : ""));
++                    setStage(Stage.DONE);
++                } else if ("cancelled".equals(outcome.statusCode)) {
++                    error = null;
++                    addLog(outcome.detail + " Tested so far: " + outcome.tested
++                            + ", phase " + safe(outcome.phase) + ".");
++                    setStage(Stage.FAILED);
++                } else {
++                    addLog("Sweep stopped (" + safe(outcome.statusCode) + "): " + outcome.detail
++                            + " Tested: " + outcome.tested + ".");
++                    error = mapError(outcome.detail);
++                    setStage(Stage.FAILED);
++                }
++            } catch (Throwable t) {
++                SweepOutcome failed = new SweepOutcome();
++                failed.detail = message(t);
++                failed.statusCode = "internal_error";
++                failed.error = message(t);
++                sweep = failed;
++                addLog("Error: " + message(t));
++                error = PixieError.of(PixieError.Kind.INTERNAL, message(t));
++                setStage(Stage.FAILED);
++            } finally {
++                attacking = false;
++                fire();
++            }
++        });
++        running = task;
++    }
++
++    /** App-private folder holding each target's sweep resume state. */
++    private String sweepStateDir() {
++        return new File(context.getFilesDir(), "wps_sweep").getAbsolutePath();
++    }
++
+     // ------------------------------------------------------------------ handshake
+ 
+     /**
+      * Captures one WPA 4-way handshake for {@code accessPoint}. The radio monitors
+@@ -746,16 +876,21 @@
+         history.add(entry);
+     }
+ 
+     public void cancelAttack() {
++        // Stop a PIN sweep cooperatively first: the campaign saves its resume
++        // state and the blocked engine call returns cleanly. cancelCurrent's
++        // Future.cancel cannot interrupt the Chaquopy call on its own.
++        bridge.cancelPinSweep();
+         cancelCurrent();
+         attacking = false;
+         stage = Stage.FAILED;
+         addLog("Stopped by the user.");
+         fire();
+     }
+ 
+     private void cancelCurrent() {
++        bridge.cancelPinSweep();
+         Future<?> task = running;
+         if (task != null) {
+             task.cancel(true);
+         }
+@@ -924,8 +1059,9 @@
+     public void handleUsbDetached() {
+         main.post(() -> {
+             addLog("USB adapter disconnected.");
+             bridge.cancelScan();
++            bridge.cancelPinSweep();
+             Future<?> task = running;
+             if (task != null) {
+                 task.cancel(true);
+             }
+Index: app/src/main/java/ma/pixiedust/app/core/Prefs.java
+===================================================================
+--- app/src/main/java/ma/pixiedust/app/core/Prefs.java
++++ app/src/main/java/ma/pixiedust/app/core/Prefs.java
+@@ -21,8 +21,9 @@
+     private static final String K_AUTO_REFRESH = "auto_refresh";
+     private static final String K_SHOW_ALL = "show_all_networks";
+     private static final String K_DEEP = "deep_mode";
+     private static final String K_LIVE_VERIFY = "live_verify";
++    private static final String K_PIN_SWEEP = "pin_sweep_mode";
+     private static final String K_DRIVER_MODE = "driver_mode";
+     private static final String K_CHIPSET = "override_chipset";
+     private static final String K_FIRMWARE = "override_firmware";
+     private static final String K_VID = "override_vid";
+@@ -142,8 +143,17 @@
+     public void setLiveVerify(boolean value) {
+         sp.edit().putBoolean(K_LIVE_VERIFY, value).apply();
+     }
+ 
++    /** True selects the sequential PIN sweep instead of the single Pixie Dust attempt. */
++    public boolean pinSweepMode() {
++        return sp.getBoolean(K_PIN_SWEEP, false);
++    }
++
++    public void setPinSweepMode(boolean value) {
++        sp.edit().putBoolean(K_PIN_SWEEP, value).apply();
++    }
++
+     /** Empty means "follow the system"; otherwise an app language tag (en/fr). */
+     public String language() {
+         String tag = sp.getString(K_LANGUAGE, "");
+         return tag == null ? "" : tag;
+Index: app/src/main/java/ma/pixiedust/app/PixieApp.java
+===================================================================
+--- app/src/main/java/ma/pixiedust/app/PixieApp.java
++++ app/src/main/java/ma/pixiedust/app/PixieApp.java
+@@ -37,13 +37,12 @@
+             // Bridge.isAvailable() will report the engine as missing.
+         }
+ 
+         prefs = new Prefs(this);
+-        String language = prefs.language();
+-        if (!language.isEmpty()) {
+-            AppCompatDelegate.setApplicationLocales(
+-                    LocaleListCompat.forLanguageTags(language));
+-        }
++        // English-only build: always run in English, whatever the system
++        // locale or a previously stored language preference says.
++        AppCompatDelegate.setApplicationLocales(
++                LocaleListCompat.forLanguageTags("en"));
+         usb = new UsbOtg(this);
+         repo = new Repo(this, usb, prefs);
+         usb.register();
+         repo.start();
+Index: app/src/main/java/ma/pixiedust/app/ui/DetailsActivity.java
+===================================================================
+--- app/src/main/java/ma/pixiedust/app/ui/DetailsActivity.java
++++ app/src/main/java/ma/pixiedust/app/ui/DetailsActivity.java
+@@ -62,10 +62,23 @@
+ 
+     private void bindOptions() {
+         b.switchDeep.setChecked(prefs.deepMode());
+         b.switchVerify.setChecked(prefs.liveVerify());
++        b.switchSweep.setChecked(prefs.pinSweepMode());
++        b.switchSweep.setOnCheckedChangeListener((buttonView, isChecked) -> applyMode());
++        applyMode();
+     }
+ 
++    /** The sweep replaces the single attempt, so its two switches don't apply then. */
++    private void applyMode() {
++        boolean sweep = b.switchSweep.isChecked();
++        b.switchDeep.setEnabled(!sweep);
++        b.switchVerify.setEnabled(!sweep);
++        b.switchDeep.setAlpha(sweep ? 0.4f : 1f);
++        b.switchVerify.setAlpha(sweep ? 0.4f : 1f);
++        b.btnStart.setText(sweep ? R.string.details_start_sweep : R.string.details_start);
++    }
++
+     private void bindBlockedState() {
+         boolean attackable = ap.canAttack();
+         b.btnStart.setEnabled(attackable);
+         b.btnStart.setAlpha(attackable ? 1f : 0.5f);
+@@ -87,30 +100,41 @@
+ 
+     private void confirmConsent() {
+         boolean deep = b.switchDeep.isChecked();
+         boolean verify = b.switchVerify.isChecked();
++        boolean sweep = b.switchSweep.isChecked();
+         prefs.setDeepMode(deep);
+         prefs.setLiveVerify(verify);
++        prefs.setPinSweepMode(sweep);
+ 
+-        String message = getString(R.string.details_consent_body,
+-                ap.displayName(getString(R.string.scan_hidden)));
++        String message;
++        if (sweep) {
++            message = getString(R.string.details_consent_sweep_body,
++                    ap.displayName(getString(R.string.scan_hidden)))
++                    + "\n\n" + getString(R.string.details_consent_sweep_note);
++        } else {
++            message = getString(R.string.details_consent_body,
++                    ap.displayName(getString(R.string.scan_hidden)));
++        }
+         if (ap.locked) {
+             message = message + "\n\n" + getString(R.string.details_consent_locked);
+         }
+ 
+         new MaterialAlertDialogBuilder(this)
+                 .setTitle(R.string.details_consent_title)
+                 .setMessage(message)
+                 .setNegativeButton(R.string.generic_cancel, null)
+-                .setPositiveButton(R.string.details_consent_start, (dialog, which) -> startRun(deep, verify))
++                .setPositiveButton(R.string.details_consent_start,
++                        (dialog, which) -> startRun(deep, verify, sweep))
+                 .show();
+     }
+ 
+-    private void startRun(boolean deep, boolean verify) {
++    private void startRun(boolean deep, boolean verify, boolean sweep) {
+         Intent intent = new Intent(this, AttackActivity.class);
+         Ui.putAp(intent, ap);
+         intent.putExtra("deep", deep);
+         intent.putExtra("verify", verify);
++        intent.putExtra("mode", sweep ? "sweep" : "pixie");
+         startActivity(intent);
+         finish();
+     }
+ }
+Index: app/src/main/java/ma/pixiedust/app/ui/SettingsActivity.java
+===================================================================
+--- app/src/main/java/ma/pixiedust/app/ui/SettingsActivity.java
++++ app/src/main/java/ma/pixiedust/app/ui/SettingsActivity.java
+@@ -8,10 +8,8 @@
+ 
+ import androidx.activity.result.ActivityResultLauncher;
+ import androidx.activity.result.contract.ActivityResultContracts;
+ import androidx.appcompat.app.AppCompatActivity;
+-import androidx.appcompat.app.AppCompatDelegate;
+-import androidx.core.os.LocaleListCompat;
+ 
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+ 
+ import java.util.List;
+@@ -23,9 +21,9 @@
+ import ma.pixiedust.app.core.UpdateFlow;
+ import ma.pixiedust.app.databinding.ActivitySettingsBinding;
+ import ma.pixiedust.app.usb.Adapters;
+ 
+-/** Scan rhythm, run defaults, language, handshake storage and the driver override. */
++/** Scan rhythm, run defaults, handshake storage and the driver override. */
+ public class SettingsActivity extends AppCompatActivity {
+ 
+     private ActivitySettingsBinding b;
+     private Prefs prefs;
+@@ -65,15 +63,13 @@
+         b.btnCheckUpdates.setOnClickListener(v -> UpdateFlow.checkManually(this));
+ 
+         bindSliders();
+         bindSwitches();
+-        bindLanguage();
+         bindChipset();
+         bindStorage();
+ 
+         binding = false;
+         updateChipsetLabel();
+-        updateLanguageLabel();
+         updateFolderLabel();
+     }
+ 
+     private void bindSliders() {
+@@ -119,53 +115,8 @@
+         b.switchDeep.setOnCheckedChangeListener((v, checked) -> prefs.setDeepMode(checked));
+         b.switchVerify.setOnCheckedChangeListener((v, checked) -> prefs.setLiveVerify(checked));
+     }
+ 
+-    private void bindLanguage() {
+-        b.btnLanguage.setOnClickListener(v -> {
+-            final String[] tags = {"", "en", "fr"};
+-            String[] labels = {
+-                    getString(R.string.settings_language_system),
+-                    getString(R.string.lang_en),
+-                    getString(R.string.lang_fr)
+-            };
+-            int checked = 0;
+-            for (int i = 0; i < tags.length; i++) {
+-                if (tags[i].equals(prefs.language())) {
+-                    checked = i;
+-                    break;
+-                }
+-            }
+-            new MaterialAlertDialogBuilder(this)
+-                    .setTitle(R.string.settings_language_section)
+-                    .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+-                        applyLanguage(tags[which]);
+-                        dialog.dismiss();
+-                    })
+-                    .setNegativeButton(R.string.generic_cancel, null)
+-                    .show();
+-        });
+-    }
+-
+-    private void applyLanguage(String tag) {
+-        prefs.setLanguage(tag);
+-        AppCompatDelegate.setApplicationLocales(tag.isEmpty()
+-                ? LocaleListCompat.getEmptyLocaleList()
+-                : LocaleListCompat.forLanguageTags(tag));
+-        updateLanguageLabel();
+-    }
+-
+-    private void updateLanguageLabel() {
+-        String tag = prefs.language();
+-        if (tag.isEmpty()) {
+-            b.languageValue.setText(R.string.settings_language_system);
+-        } else if ("fr".equals(tag)) {
+-            b.languageValue.setText(R.string.lang_fr);
+-        } else {
+-            b.languageValue.setText(R.string.lang_en);
+-        }
+-    }
+-
+     // ------------------------------------------------------ handshake storage
+ 
+     private void bindStorage() {
+         b.btnHandshakeFolder.setOnClickListener(v -> chooseFolder());
+Index: app/src/main/java/ma/pixiedust/app/ui/AttackActivity.java
+===================================================================
+--- app/src/main/java/ma/pixiedust/app/ui/AttackActivity.java
++++ app/src/main/java/ma/pixiedust/app/ui/AttackActivity.java
+@@ -62,15 +62,22 @@
+         });
+ 
+         boolean deep = getIntent().getBooleanExtra("deep", prefs.deepMode());
+         boolean verify = getIntent().getBooleanExtra("verify", prefs.liveVerify());
++        String mode = getIntent().getStringExtra("mode");
++        boolean sweep = "sweep".equals(mode)
++                || (mode == null && prefs.pinSweepMode());
+ 
+         // A configuration change must never start a second WPS attempt.
+         boolean alreadyRunning = repo.attacking
+                 && repo.target != null
+                 && ap.bssid.equalsIgnoreCase(repo.target.bssid);
+         if (!alreadyRunning) {
+-            repo.startAttack(ap, deep, verify);
++            if (sweep) {
++                repo.startPinSweep(ap);
++            } else {
++                repo.startAttack(ap, deep, verify);
++            }
+         }
+         AttackService.start(this);
+         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+     }
+Index: app/src/main/res/layout/activity_details.xml
+===================================================================
+--- app/src/main/res/layout/activity_details.xml
++++ app/src/main/res/layout/activity_details.xml
+@@ -368,8 +368,41 @@
+                             android:layout_width="wrap_content"
+                             android:layout_height="wrap_content"
+                             android:layout_marginStart="10dp" />
+                     </LinearLayout>
++
++                    <LinearLayout
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:layout_marginTop="14dp"
++                        android:gravity="center_vertical"
++                        android:orientation="horizontal">
++
++                        <LinearLayout
++                            android:layout_width="0dp"
++                            android:layout_height="wrap_content"
++                            android:layout_weight="1"
++                            android:orientation="vertical">
++
++                            <TextView
++                                android:layout_width="match_parent"
++                                android:layout_height="wrap_content"
++                                android:text="@string/details_sweep"
++                                android:textAppearance="@style/TextAppearance.PixieDust.Title" />
++
++                            <TextView
++                                android:layout_width="match_parent"
++                                android:layout_height="wrap_content"
++                                android:text="@string/details_sweep_hint"
++                                android:textAppearance="@style/TextAppearance.PixieDust.Caption" />
++                        </LinearLayout>
++
++                        <com.google.android.material.materialswitch.MaterialSwitch
++                            android:id="@+id/switchSweep"
++                            android:layout_width="wrap_content"
++                            android:layout_height="wrap_content"
++                            android:layout_marginStart="10dp" />
++                    </LinearLayout>
+                 </LinearLayout>
+             </com.google.android.material.card.MaterialCardView>
+ 
+ 
+Index: app/src/main/res/layout/activity_settings.xml
+===================================================================
+--- app/src/main/res/layout/activity_settings.xml
++++ app/src/main/res/layout/activity_settings.xml
+@@ -408,67 +408,8 @@
+                     </LinearLayout>
+                 </LinearLayout>
+             </com.google.android.material.card.MaterialCardView>
+ 
+-            <!-- Language -->
+-            <com.google.android.material.card.MaterialCardView
+-                style="@style/Widget.PixieDust.Card"
+-                android:layout_width="match_parent"
+-                android:layout_height="wrap_content"
+-                android:layout_marginTop="10dp"
+-                app:contentPadding="18dp">
+-
+-                <LinearLayout
+-                    android:layout_width="match_parent"
+-                    android:layout_height="wrap_content"
+-                    android:orientation="vertical">
+-
+-                    <TextView
+-                        android:layout_width="match_parent"
+-                        android:layout_height="wrap_content"
+-                        android:text="@string/settings_language_section"
+-                        android:textAppearance="@style/TextAppearance.PixieDust.Section" />
+-
+-                    <LinearLayout
+-                        android:layout_width="match_parent"
+-                        android:layout_height="wrap_content"
+-                        android:layout_marginTop="8dp"
+-                        android:gravity="center_vertical"
+-                        android:orientation="horizontal">
+-
+-                        <ImageView
+-                            android:layout_width="20dp"
+-                            android:layout_height="20dp"
+-                            android:contentDescription="@null"
+-                            android:src="@drawable/ic_language" />
+-
+-                        <TextView
+-                            android:id="@+id/languageValue"
+-                            android:layout_width="0dp"
+-                            android:layout_height="wrap_content"
+-                            android:layout_marginStart="10dp"
+-                            android:layout_weight="1"
+-                            android:textAppearance="@style/TextAppearance.PixieDust.Title" />
+-
+-                        <com.google.android.material.button.MaterialButton
+-                            android:id="@+id/btnLanguage"
+-                            style="@style/Widget.Material3.Button.TextButton"
+-                            android:layout_width="wrap_content"
+-                            android:layout_height="wrap_content"
+-                            android:minWidth="0dp"
+-                            android:text="@string/settings_language_change"
+-                            android:textColor="@color/indigo" />
+-                    </LinearLayout>
+-
+-                    <TextView
+-                        android:layout_width="match_parent"
+-                        android:layout_height="wrap_content"
+-                        android:layout_marginTop="4dp"
+-                        android:text="@string/settings_language_note"
+-                        android:textAppearance="@style/TextAppearance.PixieDust.Caption" />
+-                </LinearLayout>
+-            </com.google.android.material.card.MaterialCardView>
+-
+             <!-- Adapter -->
+             <com.google.android.material.card.MaterialCardView
+                 style="@style/Widget.PixieDust.Card"
+                 android:layout_width="match_parent"
+Index: app/src/main/res/xml/locales_config.xml
+===================================================================
+--- app/src/main/res/xml/locales_config.xml
++++ app/src/main/res/xml/locales_config.xml
+@@ -1,5 +1,4 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <locale-config xmlns:android="http://schemas.android.com/apk/res/android">
+     <locale android:name="en" />
+-    <locale android:name="fr" />
+ </locale-config>
+Index: app/src/main/res/values/strings.xml
+===================================================================
+--- app/src/main/res/values/strings.xml
++++ app/src/main/res/values/strings.xml
+@@ -83,17 +83,22 @@
+     <string name="details_deep">Deep offline search</string>
+     <string name="details_deep_hint">Extra PRNG models: slower, better coverage.</string>
+     <string name="details_verify">Fetch the PSK now</string>
+     <string name="details_verify_hint">One WPS transaction right after the PIN is found.</string>
++    <string name="details_sweep">Sequential PIN sweep</string>
++    <string name="details_sweep_hint">Try PINs one by one (both halves). Resumable, but can take hours and may trip WPS lockout.</string>
+     <string name="details_start">Start the single attempt</string>
++    <string name="details_start_sweep">Start the PIN sweep</string>
+     <string name="details_blocked_title">Can\'t target this network</string>
+     <string name="details_blocked_no_wps">This network doesn\'t advertise WPS.</string>
+     <string name="details_blocked_hidden">Hidden networks need a manual name and channel.</string>
+     <string name="details_blocked_channel">Only 2.4 GHz channels 1–14 can be used.</string>
+     <string name="details_consent_title">One attempt, your network</string>
+     <string name="details_consent_body">This runs one WPS attempt with the recovered PIN on %1$s. It can consume one slot of the router\'s WPS lockout budget. Continue only if you own this network or have written permission to test it.</string>
+     <string name="details_consent_locked">The AP already reports WPS lockout: the attempt may fail immediately.</string>
+     <string name="details_consent_start">Run one attempt</string>
++    <string name="details_consent_sweep_body">This tries WPS PINs one by one on %1$s (common PINs first, then both PIN halves in order). It sends many real WPS attempts and can exhaust or trip the router\'s WPS lockout budget.</string>
++    <string name="details_consent_sweep_note">It can run for hours. Progress is saved: stopping and starting again resumes where it left off. Continue only if you own this network or have written permission to test it.</string>
+     <string name="details_footnote">The PIN and password are kept on this device in your private history, and are never sent over the internet or written to logs.</string>
+ 
+     <!-- ================= Attack ================= -->
+     <string name="attack_title">Attempt</string>
+diff --git a/app/src/main/res/values-fr/strings.xml b/app/src/main/res/values-fr/strings.xml
+deleted file mode 100644
+--- a/app/src/main/res/values-fr/strings.xml
++++ /dev/null
+@@ -1,412 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<resources>
+-
+-    <string name="app_name">Pixie Dust</string>
+-
+-    <!-- ================= Scan ================= -->
+-    <string name="scan_title">Scanner le réseau</string>
+-    <string name="scan_adapter_none">Aucun adaptateur connecté</string>
+-    <string name="scan_adapter_named">Adaptateur : %1$s</string>
+-    <string name="scan_count_zero">Rien pour le moment</string>
+-    <string name="scan_count_many">%1$d réseau(x)</string>
+-    <string name="scan_last_scan">%1$d AP · %2$d beacon · %3$s</string>
+-    <string name="scan_btn_scan">Balayer</string>
+-    <string name="scan_btn_scanning">Balayage…</string>
+-    <string name="scan_next_in">Suivant dans %1$d s</string>
+-    <string name="scan_waiting">Ouverture de l’adaptateur USB…</string>
+-    <string name="scan_empty_title">Rien pour le moment</string>
+-    <string name="scan_empty_body">Branchez un adaptateur Wi-Fi USB pris en charge dans le téléphone avec un câble OTG, puis touchez Balayer.</string>
+-    <string name="scan_hidden">(masqué)</string>
+-    <string name="scan_ch">Canal %1$d</string>
+-    <string name="scan_dbm">%1$d dBm</string>
+-    <string name="scan_wps">WPS</string>
+-    <string name="scan_pixie">Pixie</string>
+-    <string name="scan_wps_lock">verrouillé</string>
+-    <string name="btn_drivers">Adaptateur</string>
+-    <string name="btn_settings">Réglages</string>
+-    <string name="cd_settings">Réglages</string>
+-    <string name="cd_support">Assistance sur Telegram</string>
+-    <string name="support_no_browser">Aucun navigateur pour ouvrir Telegram.</string>
+-    <string name="cd_adapter">Adaptateur</string>
+-    <string name="cd_logo">Pixie Dust</string>
+-    <string name="cd_signal">Intensité du signal</string>
+-
+-    <!-- ================= Errors ================= -->
+-    <string name="err_title">Une erreur s’est produite</string>
+-    <string name="err_details_show">Détails techniques</string>
+-    <string name="btn_retry">Réessayer</string>
+-    <string name="err_usb_permission">L’accès USB a été refusé. Touchez le bouton et autorisez l’adaptateur.</string>
+-    <string name="err_no_device">Aucun adaptateur USB sur le port OTG.</string>
+-    <string name="err_no_driver">Aucun pilote ne correspond à cet adaptateur.</string>
+-    <string name="err_driver_mismatch">Le pilote imposé ne correspond pas à l’adaptateur. Réinitialisez le contournement.</string>
+-    <string name="err_wrong_interface">Mauvaise interface USB. Débranchez l’adaptateur, puis rebranchez-le.</string>
+-    <string name="err_firmware">Firmware absent ou corrompu pour cette puce.</string>
+-    <string name="err_zerocd">L’adaptateur est en mode CD-ROM. Éjectez-le, puis rebranchez-le.</string>
+-    <string name="err_libusb">La couche USB a échoué. Rebranchez l’adaptateur.</string>
+-    <string name="err_interface_claim">Impossible de réserver l’interface USB. Rebranchez l’adaptateur.</string>
+-    <string name="err_driver_init">Le pilote n’a pas pu démarrer sur cet adaptateur.</string>
+-    <string name="err_rfkill_off">L’adaptateur signale son interrupteur radio sur off. Allumez l’interrupteur ou rebranchez l’adaptateur sur un autre port USB.</string>
+-    <string name="err_zero_frames">L’adaptateur s’est ouvert, mais aucun trame radio n’est arrivé.</string>
+-    <string name="err_no_beacons">J’ai reçu %1$d trames, mais aucun point d’accès n’a pu être décodé.</string>
+-    <string name="err_scan_empty">Aucun réseau Wi-Fi dans ce balayage.</string>
+-    <string name="err_wps_locked">Le point d’accès signale un verrouillage WPS.</string>
+-    <string name="err_m1m3_timeout">Le point d’accès n’a pas répondu au handshake WPS dans les temps.</string>
+-    <string name="err_assoc_failed">L’association au point d’accès a échoué.</string>
+-    <string name="err_no_m1">Le routeur n’a pas commencé une nouvelle session WPS. Attendez une minute, puis réessayez.</string>
+-    <string name="err_offline_crack">Pixie Dust n’a pas pu récupérer ce PIN. La moitié avant est dans les détails.</string>
+-    <string name="err_engine">Le moteur Pixie Dust a rencontré une erreur interne.</string>
+-    <string name="err_verify_rejected">Le point d’accès a rejeté le PIN.</string>
+-    <string name="err_pin_ok_no_credential">Le PIN est valide, mais le point d’accès n’a renvoyé aucun mot de passe.</string>
+-    <string name="err_m7_decrypt">Impossible de décrypter le message final qui porte le mot de passe.</string>
+-    <string name="err_verify_timeout">La transaction WPS de vérification a expiré.</string>
+-    <string name="err_usb_detached">L’adaptateur a été déconnecté.</string>
+-    <string name="err_internal">Erreur inattendue. Voyez les détails.</string>
+-
+-    <!-- ================= Details ================= -->
+-    <string name="details_title">Réseau</string>
+-    <string name="details_bssid">BSSID</string>
+-    <string name="details_channel">Canal</string>
+-    <string name="details_band">Bande</string>
+-    <string name="details_band_24">2,4 GHz</string>
+-    <string name="details_band_5">5 GHz</string>
+-    <string name="details_security">Sécurité</string>
+-    <string name="details_vendor">Fabricant</string>
+-    <string name="details_wps_on">WPS %1$s</string>
+-    <string name="details_section_plan">Ce que fait l’opération</string>
+-    <string name="details_step1">1. Ouvre l’adaptateur et capte le handshake WPS M1 → M3.</string>
+-    <string name="details_step2">2. Restitue le PIN hors ligne avec Pixie Dust.</string>
+-    <string name="details_step3">3. Envoie une seule transaction WPS pour vérifier le PIN et récupérer le PSK.</string>
+-    <string name="details_step4">4. Sans nouvelle tentative et sans dépasser le verrou : une seule tentative par lancement.</string>
+-    <string name="details_locked_title">WPS verrouillé signalé</string>
+-    <string name="details_locked_body">Le point d’accès signale un verrouillage. L’opération peut être rejetée ou épuiser la tentative restante.</string>
+-    <string name="details_options">Cette exécution</string>
+-    <string name="details_deep">Recherche hors ligne approfondie</string>
+-    <string name="details_deep_hint">Modèles PRNG supplémentaires : plus lent, mais plus large.</string>
+-    <string name="details_verify">Récupérer le PSK maintenant</string>
+-    <string name="details_verify_hint">Une transaction WPS juste pour confirmer le PIN et en demander le PSK.</string>
+-    <string name="details_start">Lancer l’opération</string>
+-    <string name="details_blocked_title">Ce réseau ne peut pas être ciblé</string>
+-    <string name="details_blocked_no_wps">Ce réseau ne propose pas de WPS.</string>
+-    <string name="details_blocked_hidden">Les réseaux masqués exigent un SSID et un canal saisis manuellement.</string>
+-    <string name="details_blocked_channel">Seuls les canaux 2,4 GHz de 1 à 14 sont utilisés.</string>
+-    <string name="details_consent_title">Une opération, sur votre réseau</string>
+-    <string name="details_consent_body">Une tentative WPS unique avec le PIN récupéré sur %1$s sera faite ici. Elle peut épuiser une des places du verrou WPS dans l’adaptateur. Continuez seulement si vous possédez ce réseau ou si vous avez une autorisation écrite de le tester.</string>
+-    <string name="details_consent_locked">Le point d’accès signale un verrouillage préalable : l’opération peut être rejetée tout de suite.</string>
+-    <string name="details_consent_start">Lancer l’opération</string>
+-    <string name="details_footnote">Le PIN et le mot de passe sont conservés sur cet appareil dans votre historique privé ; ils ne sont jamais envoyés sur Internet ni écrits dans les journaux.</string>
+-
+-    <!-- ================= Attack ================= -->
+-    <string name="attack_title">L’opération</string>
+-    <string name="attack_running_title">En cours sur %1$s</string>
+-    <string name="attack_step_usb">Adaptateur</string>
+-    <string name="attack_step_capture">Capture</string>
+-    <string name="attack_step_offline">Recherche PIN</string>
+-    <string name="attack_step_verify">Vérification</string>
+-    <string name="attack_step_password">PSK</string>
+-    <string name="attack_step_done">Terminé</string>
+-    <string name="attack_step_failed">Arrêté</string>
+-    <string name="attack_log_title">Journal en direct</string>
+-    <string name="attack_cancel">Arrêter</string>
+-    <string name="attack_cancel_confirm">Arrêter l’opération ?</string>
+-    <string name="attack_cancel_body">L’adaptateur se libère immédiatement ; aucune nouvelle tentative n’est faite.</string>
+-    <string name="attack_keep_open">Laisser cet écran ouvert et l’adaptateur branché.</string>
+-
+-    <!-- ================= Result ================= -->
+-    <string name="result_title">Résultat</string>
+-    <string name="result_pin_label">WPS PIN</string>
+-    <string name="result_psk_label">Mot de passe Wi-Fi</string>
+-    <string name="result_copy">Copier</string>
+-    <string name="result_copied">Copié</string>
+-    <string name="result_psk_pending">Le PIN a été accepté, mais le point d’accès n’a pas renvoyé de PSK. Lancez la vérification directe pour l’obtenir.</string>
+-    <string name="result_psk_none">Aucun PSK obtenu.</string>
+-    <string name="result_verify_again">Vérifier le PIN et récupérer le PSK</string>
+-    <string name="result_rescan">Nouvelle balade</string>
+-    <string name="result_status_pin_psk">PIN et PSK récupérés</string>
+-    <string name="result_status_pin_only">PIN récupéré · PSK absent</string>
+-    <string name="result_status_failed">L’opération s’est arrêtée</string>
+-
+-    <!-- ================= Settings ================= -->
+-    <string name="settings_title">Réglages</string>
+-    <string name="settings_scan_section">Balayage</string>
+-    <string name="settings_scan_timeout">Durée du balayage</string>
+-    <string name="settings_refresh">Intervalle de balayage auto</string>
+-    <string name="settings_seconds">%1$d s</string>
+-    <string name="settings_keep_on_title">Garder l’écran allumé</string>
+-    <string name="settings_keep_on_body">Empêche le CPU de dormir pendant une tentative.</string>
+-    <string name="settings_auto_title">Balayage automatique</string>
+-    <string name="settings_auto_body">Rafraîchit la liste pendant que l’app est ouverte.</string>
+-    <string name="settings_all_title">Afficher tous les réseaux</string>
+-    <string name="settings_all_body">Affiche aussi les réseaux sans WPS ou WPA. Activé par défaut : la liste montre tout, avec un code couleur de compatibilité PixieDust.</string>
+-    <string name="settings_attack_section">Valeurs par défaut de l’opération</string>
+-    <string name="settings_deep_title">Recherche hors ligne approfondie</string>
+-    <string name="settings_deep_body">Essaie des modèles PRNG supplémentaires. Plus lent, parfois décisif.</string>
+-    <string name="settings_verify_title">Récupérer le PSK dans la même exécution</string>
+-    <string name="settings_verify_body">Une transaction WPS de plus quand un PIN est trouvé.</string>
+-    <string name="settings_language_section">Langue</string>
+-    <string name="settings_language_system">Suivre le système</string>
+-    <string name="settings_language_note">L’anglais et le français sont inclus. Android 13+ permet aussi de choisir la langue par application.</string>
+-    <string name="settings_language_change">Modifier</string>
+-    <string name="settings_driver_section">Adaptateur et pilote</string>
+-    <string name="settings_chipset">Surcharge du jeu de puces</string>
+-    <string name="settings_chipset_auto">Détection automatique</string>
+-    <string name="settings_reset">Réinitialiser les surcharges</string>
+-    <string name="settings_open_drivers">Ouvrir le diagnostic de l’adaptateur</string>
+-    <string name="settings_about_row">À propos de Pixie Dust</string>
+-    <string name="lang_en">English</string>
+-    <string name="lang_fr">Français</string>
+-
+-    <!-- Stockage des handshakes -->
+-    <string name="settings_storage_section">Stockage des handshakes</string>
+-    <string name="settings_storage_body">Les fichiers pcap capturés sont écrits ici, hors de Android/data, pour qu’un gestionnaire de fichiers puisse les ouvrir.</string>
+-    <string name="settings_folder_change">Changer de dossier</string>
+-    <string name="settings_folder_default">Download/Hanshake (par défaut)</string>
+-    <string name="settings_folder_pick">Choisir un autre dossier…</string>
+-    <string name="settings_folder_custom">Nom de dossier personnalisé…</string>
+-    <string name="settings_folder_name_title">Nom du dossier</string>
+-    <string name="settings_folder_save">Enregistrer</string>
+-    <string name="settings_folder_invalid">Utilisez un nom sans / ni ..</string>
+-    <string name="settings_folder_pick_failed">Le sélecteur de dossier système n’est pas disponible</string>
+-    <string name="settings_folder_saved">Dossier mis à jour</string>
+-    <string name="settings_updates_section">Mises à jour</string>
+-    <string name="settings_updates_body">Vérifie GitHub au lancement lorsque vous êtes en ligne. Rien n’est téléchargé ni installé sans votre accord.</string>
+-    <string name="settings_check_updates">Vérifier les mises à jour</string>
+-
+-    <!-- ================= Drivers ================= -->
+-    <string name="drivers_title">Adaptateur</string>
+-    <string name="drivers_connected_title">Adaptateur connecté</string>
+-    <string name="drivers_none_title">Aucun adaptateur</string>
+-    <string name="drivers_none_body">Branchez un adaptateur Wi-Fi USB pris en charge via un câble OTG.</string>
+-    <string name="drivers_supported">Pris en charge</string>
+-    <string name="drivers_unknown">Inconnu</string>
+-    <string name="drivers_permission">Autoriser l’accès USB</string>
+-    <string name="drivers_test">Lancer le test du pilote</string>
+-    <string name="drivers_testing">Lancement du test du pilote…</string>
+-    <string name="drivers_steps_title">Étapes du test</string>
+-    <string name="drivers_list_title">Adaptateurs pris en charge</string>
+-    <string name="drivers_list_hint">Les noms de puces et plages proviennent des pilotes intégrés.</string>
+-    <string name="drivers_vidpid">0x%1$s</string>
+-
+-    <!-- ================= Disclaimer ================= -->
+-    <string name="disclaimer_title">Avant de commencer</string>
+-    <string name="disclaimer_kicker">Lisez-le une fois - l’appli ne vous le demandera plus</string>
+-    <string name="disclaimer_body">Cet outil réalise un audit WPS Pixie Dust sur des réseaux Wi-Fi que vous êtes autorisé à tester.
+-
+-• Utilisez-le uniquement sur votre réseau ou avec l’autorisation écrite de son propriétaire. Tester un réseau sans autorisation est illégal dans de nombreux pays.
+-• Chaque exécution envoie exactement une transaction WPS. Aucune répétition, aucun contournement de verrouillage et aucun flood.
+-• Un routeur peut verrouiller WPS après quelques échecs. Ce verrouillage est réel et peut nécessiter un redémarrage physique.
+-• Sans root, sans wpa_supplicant, sans recherche de PIN en ligne : Pixie Dust uniquement, avec un adaptateur USB pris en charge.
+-• Le PIN et le mot de passe sont conservés dans l’historique privé de l’application sur ce téléphone. Ils ne sont jamais écrits dans les journaux et ne quittent pas l’appareil.
+-• L’application n’a pas l’autorisation INTERNET : aucune donnée ne quitte le téléphone.
+-
+-En continuant, vous confirmez avoir compris ces conditions et être autorisé à tester les réseaux sélectionnés.</string>
+-    <string name="disclaimer_accept">J’ai l’autorisation — continuer</string>
+-    <string name="disclaimer_decline">Fermer</string>
+-
+-    <!-- ================= About ================= -->
+-    <string name="about_title">À propos de Pixie Dust</string>
+-    <string name="about_version">Version %1$s</string>
+-    <string name="about_body">Petite appli à usage unique : récupérer le WPS PIN avec Pixie Dust, puis le vérifier une fois sur le point d’accès.</string>
+-    <string name="about_line_no_internet">Aucun compte, aucun suivi - le réseau sert uniquement à la vérification facultative des mises à jour</string>
+-    <string name="about_line_no_root">Sans root ni wpa_supplicant</string>
+-    <string name="about_line_one_attempt">Un seul PIN par exécution</string>
+-    <string name="about_line_logs">Le PIN et le mot de passe restent dans l’historique privé de l’appli, jamais dans les journaux</string>
+-    <string name="about_engine">Moteur : PixieDust (Python 3.11 intégré via Chaquopy)</string>
+-    <string name="about_licence">GPL-3.0 — la licence complète est fournie avec l’archive source.</string>
+-    <string name="about_close">Fermer</string>
+-
+-    <!-- Mise à jour facultative intégrée -->
+-    <string name="update_channel_name">Mises à jour</string>
+-    <string name="update_title">Mise à jour disponible</string>
+-    <string name="update_body">Pixie Dust %1$s est disponible. Vous utilisez %2$s. Rien ne change tant que vous ne l\'installez pas.</string>
+-    <string name="update_download">Télécharger</string>
+-    <string name="update_download_queued">Téléchargement de la mise à jour. Vous pouvez continuer à utiliser Pixie Dust.</string>
+-    <string name="update_download_failed">Le téléchargement n\'a pas pu démarrer.</string>
+-    <string name="update_download_title">Téléchargement de Pixie Dust %1$s</string>
+-    <string name="update_download_body">L\'installateur ne s\'ouvre que si vous le touchez.</string>
+-    <string name="update_later">Plus tard</string>
+-    <string name="update_whats_new">Nouveautés</string>
+-    <string name="update_checking">Vérification des mises à jour…</string>
+-    <string name="update_check_current">Vous avez la dernière version.</string>
+-    <string name="update_check_failed">Vérification impossible. Vérifiez votre connexion et réessayez.</string>
+-    <string name="update_no_notes">Aucune note de version.</string>
+-    <string name="update_notes_title">Nouveautés de %1$s</string>
+-    <string name="update_notes_all">Notes de version</string>
+-    <string name="update_type_new">Nouveau</string>
+-    <string name="update_type_fix">Correctif</string>
+-    <string name="update_type_improvement">Amélioration</string>
+-    <string name="update_note_title">Pixie Dust %1$s est disponible</string>
+-    <string name="update_note_text">Touchez pour voir les nouveautés et télécharger.</string>
+-    <string name="update_ready_title">Mise à jour prête à installer</string>
+-    <string name="update_ready_text">Pixie Dust a été téléchargé et vérifié. Touchez pour installer.</string>
+-    <string name="update_failed_title">Échec du téléchargement</string>
+-    <string name="update_failed_text">Le fichier est incomplet ou incorrect. Pixie Dust reste inchangé.</string>
+-    <string name="about_check_updates">Vérifier les mises à jour</string>
+-    <string name="about_release_notes">Notes de version</string>
+-    <string name="about_telegram_support">Rejoindre l’assistance Telegram</string>
+-    <string name="about_support_project">Soutenir le projet</string>
+-
+-    <!-- ================= Support / donations ================= -->
+-    <string name="support_title">Soutenir le projet</string>
+-    <string name="support_body">Si Pixie Dust vous est utile, vous pouvez aider à le garder indépendant : copiez une adresse ci-dessous et envoyez le montant de votre choix. Merci.</string>
+-    <string name="support_copy">Copier</string>
+-    <string name="support_copied">Adresse copiée</string>
+-    <string name="support_telegram">Rejoindre l’assistance Telegram</string>
+-    <string name="support_note">Les adresses sont fournies à titre informatif. Pixie Dust ne demande jamais de paiement pour débloquer une fonction.</string>
+-    <string name="support_btc">Bitcoin (BTC)</string>
+-    <string name="support_btc_address">bc1qkcxl9wssq0ulfkapshupu6s4p9m9spyypgyudw</string>
+-    <string name="support_eth">Ethereum (ETH)</string>
+-    <string name="support_eth_address">0x785D5A5a29FC25D7460095f8c09CEC4C6c10c8e0</string>
+-    <string name="support_ltc">Litecoin (LTC)</string>
+-    <string name="support_ltc_address">ltc1qpsn499zgzu9sqap67w8l4vumjlda3mk7gnrnfc</string>
+-    <string name="support_sol">Solana (SOL)</string>
+-    <string name="support_sol_address">8xnMikxK2SADx4ZAo46WRZ6cMZ2gdLjhegNi1PBuf1oe</string>
+-    <string name="support_trx">Tron (TRX)</string>
+-    <string name="support_trx_address">TXUYnmCwXAXV7HRntyKzkkrZSDRaBVTFzK</string>
+-    <string name="install_title">Mise à jour</string>
+-    <string name="install_verifying">Vérification du téléchargement…</string>
+-    <string name="install_ready_title">Prête à installer</string>
+-    <string name="install_ready_body">Pixie Dust %1$s est téléchargé et sa signature correspond à l\'application installée.</string>
+-    <string name="install_install">Installer</string>
+-    <string name="install_later">Plus tard</string>
+-    <string name="install_allow">Autoriser l\'installation</string>
+-    <string name="install_unknown_sources">Android a besoin de votre autorisation pour installer les mises à jour de Pixie Dust.</string>
+-    <string name="install_missing">Le fichier téléchargé n\'existe plus. Téléchargez-le à nouveau.</string>
+-    <string name="install_hash">Le fichier ne correspond pas à l\'empreinte publiée. Rien n\'a été installé.</string>
+-    <string name="install_signature">Le fichier n\'est pas signé avec la même clé que Pixie Dust. Rien n\'a été installé.</string>
+-    <string name="install_error">Le fichier n\'a pas pu être vérifié. Rien n\'a été installé.</string>
+-    <string name="install_failed_to_open">Impossible d\'ouvrir l\'installateur.</string>
+-
+-    <!-- ================= Service ================= -->
+-    <string name="service_channel">L’opération</string>
+-    <string name="service_title">Pixie Dust travaille</string>
+-    <string name="service_text">Garder l’adaptateur branché</string>
+-
+-    <string name="generic_back">Retour</string>
+-    <string name="generic_cancel">Annuler</string>
+-    <string name="generic_close">Fermer</string>
+-
+-    <!-- ================= USB engine ================= -->
+-    <string name="drivers_engine_title">Moteur USB</string>
+-    <string name="drivers_engine_ok">libusb %1$s · %2$s</string>
+-    <string name="drivers_engine_fail">libusb n’a pas chargé</string>
+-    <string name="drivers_engine_checking">Vérification du moteur USB…</string>
+-
+-    <string name="scan_only_candidates">Seuls les réseaux utilisables par PixieDust (WPS + WPA) sont affichés. Activez « Afficher tous les réseaux » dans les réglages pour voir les autres.</string>
+-    <string name="scan_none_candidates_title">Aucun réseau utilisable par Pixie Dust</string>
+-    <string name="scan_none_candidates_body">%1$d réseau(x) trouvé(s), mais aucun n’annonce WPS avec WPA/WPA2. Activez « Afficher tous les réseaux » dans les réglages pour les voir quand même.</string>
+-    <string name="scan_clients">%1$d clients</string>
+-    <string name="scan_clients_one">1 client</string>
+-    <string name="attack_detail_usb">Ouverture de l’adaptateur et lecture de ses descripteurs USB…</string>
+-    <string name="attack_detail_capture">Un EAPOL-Start sur le canal %1$d, puis attente du handshake WPS M1–M3…</string>
+-    <string name="attack_detail_offline">Recherche PRNG hors ligne — la radio reste silencieuse pendant ce temps…</string>
+-    <string name="attack_detail_verify">Une transaction WPS pour confirmer le PIN et demander le PSK…</string>
+-    <string name="attack_detail_password">Décryptage du dernier message WPS qui porte le mot de passe…</string>
+-    <string name="attack_detail_done">Terminé. Le PIN et le mot de passe sont sur l’écran de résultat.</string>
+-    <string name="attack_detail_failed">Arrêté. Le diagnostic de l’écran suivant explique ce qui s’est passé.</string>
+-    <string name="attack_facts">%1$s · %2$s</string>
+-    <string name="attack_facts_capture">M1–M3 capturés</string>
+-    <string name="attack_facts_crack">Recherche PIN %1$s</string>
+-    <string name="attack_facts_verify">PSK renvoyé</string>
+-    <string name="attack_facts_none">Aucune étape terminée</string>
+-    <string name="result_table_title">Summary</string>
+-    <string name="result_table_ssid">Network</string>
+-    <string name="result_table_bssid">MAC address</string>
+-    <string name="result_table_vendor">Fabricant</string>
+-    <string name="result_vendor_unknown">Fabricant inconnu</string>
+-    <string name="result_table_psk">Password</string>
+-    <string name="result_table_pin">PIN</string>
+-    <string name="result_table_clients">Clients</string>
+-    <string name="handshake_title">Capture du handshake WPA</string>
+-    <string name="handshake_body">Écoute le canal de ce réseau et enregistre le handshake WPA 4-way d’un client qui se reconnecte. Si aucun client ne revient de lui-même, un petit nombre de trames deauth est envoyé aux clients vus sur ce BSSID pour forcer un nouveau handshake. Rien n’est envoyé tant que la capture n’est pas lancée.</string>
+-    <string name="handshake_start">Lancer la capture du handshake</string>
+-    <string name="handshake_running">Écoute sur le canal %1$d…</string>
+-    <string name="handshake_stop">Arrêter la capture</string>
+-    <string name="handshake_consent_title">Capture sur votre réseau</string>
+-    <string name="handshake_consent_body">Ceci enregistre le handshake WPA de %1$s. Un petit nombre de trames deauth est envoyé aux clients vus sur ce réseau pour forcer un nouveau handshake. Le fichier est écrit dans le dossier choisi dans les réglages. Continuez seulement si ce réseau vous appartient ou si vous avez une autorisation écrite de le tester.</string>
+-    <string name="handshake_consent_start">Lancer la capture</string>
+-    <string name="handshake_saved">Enregistré dans %1$s</string>
+-    <string name="handshake_partial">Capture enregistrée, mais aucun handshake complet observé : %1$s</string>
+-    <string name="handshake_empty">Aucune trame pour ce réseau pendant la fenêtre. Un client doit se reconnecter ; rien n’a été enregistré.</string>
+-    <string name="handshake_complete">Handshake complet : M%1$s</string>
+-    <string name="handshake_messages">Messages EAPOL observés : %1$s</string>
+-    <string name="handshake_copy_path">Copier le chemin</string>
+-    <string name="handshake_path_copied">Chemin copié</string>
+-    <string name="handshake_stats">%1$d trames · %2$d EAPOL · %3$d clients · %4$s</string>
+-    <string name="handshake_deauth_stats">deauth %1$d/%2$d acquittés · %3$d salves</string>
+-    <string name="handshake_success_title">Handshake complet capturé</string>
+-    <string name="handshake_saved_title">Capture enregistrée</string>
+-    <string name="handshake_failed_title">Échec de la capture</string>
+-    <string name="handshake_success_sub">Enregistré dans %1$s</string>
+-    <string name="handshake_stop_body">Arrête la capture. Aucune nouvelle tentative n’est effectuée après.</string>
+-    <string name="handshake_log_title">Journal des opérations</string>
+-    <string name="handshake_stage_title">Étapes</string>
+-    <string name="handshake_target">%1$s · %2$s</string>
+-    <string name="hs_stage_usb">Ouvrir l’adaptateur</string>
+-    <string name="hs_stage_monitor">Réception monitor</string>
+-    <string name="hs_stage_deauth">Deauth limité</string>
+-    <string name="hs_stage_extract">Extraction EAPOL</string>
+-    <string name="hs_stage_save">Enregistrer le pcap</string>
+-    <string name="hs_detail_usb">Ouverture de l’adaptateur et lecture de ses descripteurs USB…</string>
+-    <string name="hs_detail_monitor">Écoute sur le canal %1$d. Chaque trame du canal est lue.</string>
+-    <string name="hs_detail_deauth">Envoi d’un petit nombre de trames deauth aux clients vus sur ce BSSID, pour les forcer à se reconnecter.</string>
+-    <string name="hs_detail_extract">Extraction des EAPOL M1–M4 des trames capturées et association.</string>
+-    <string name="hs_detail_saving">Écriture du pcap dans le dossier de handshakes choisi.</string>
+-    <string name="hs_detail_done">Capture terminée. Le fichier est dans le dossier de handshakes choisi dans les réglages.</string>
+-    <string name="hs_log_1">1/5 · Ouvrir l’adaptateur et régler le canal %1$d.</string>
+-    <string name="hs_log_2">2/5 · Réception monitor brute : chaque trame du canal est lue.</string>
+-    <string name="hs_log_3">3/5 · Envoi d’un deauth limité aux clients vus ici, pour forcer un nouveau handshake.</string>
+-    <string name="hs_log_4">4/5 · Extraction des EAPOL M1–M4 des trames capturées.</string>
+-    <string name="hs_log_5">5/5 · Écriture du pcap dans le dossier de handshakes choisi.</string>
+-    <string name="sheet_capture">Capturer le handshake WPA</string>
+-    <string name="sheet_capture_sub">Attendez qu’un client s’authentifie.</string>
+-    <string name="sheet_attack">Attaque Pixie Dust</string>
+-    <string name="sheet_attack_sub">Exploite la faille WPS.</string>
+-    <string name="sheet_title">Détails du réseau</string>
+-    <string name="details_clients">%1$d connected</string>
+-    <string name="details_clients_none">No client seen</string>
+-    <string name="success_title">Opération réussie</string>
+-    <string name="success_psk">Le mot de passe Wi-Fi a été récupéré</string>
+-    <string name="success_pin">Le PIN WPS a été récupéré</string>
+-    <string name="success_hint">Conservé aussi dans l’historique privé de l’appli.</string>
+-
+-    <!-- ================= Modèle du routeur ================= -->
+-    <string name="device_vendor_model">%1$s · %2$s</string>
+-    <string name="result_table_model">Modèle</string>
+-    <string name="result_model_unknown">Modèle inconnu</string>
+-
+-    <!-- ================= Validation du handshake ================= -->
+-    <string name="handshake_valid_title">Handshake valide capturé</string>
+-    <string name="handshake_valid_sub">Enregistré dans %1$s</string>
+-    <string name="handshake_pair_line">Paire %1$s · %2$d paire(s) cassable(s) · client %3$s</string>
+-    <string name="handshake_no_valid_title">Aucun handshake valide</string>
+-    <string name="handshake_no_valid_sub">Rien n’a été enregistré. %1$s</string>
+-    <string name="handshake_no_valid_reason">Aucune paire de handshake exploitable n’a été capturée.</string>
+-
+-    <!-- ================= Dialogues de réussite ================= -->
+-    <string name="hs_dialog_title">Handshake enregistré</string>
+-    <string name="hs_dialog_body">Un handshake complet a été validé puis écrit dans ce fichier.</string>
+-    <string name="hs_dialog_open">Ouvrir le fichier</string>
+-    <string name="hs_dialog_open_failed">Aucune application n’a pu ouvrir ce fichier. Le chemin a été copié.</string>
+-    <string name="success_dialog_copy">Copier</string>
+-
+-    <!-- ================= Historique ================= -->
+-    <string name="history_title">Historique</string>
+-    <string name="cd_history">Historique</string>
+-    <string name="history_empty_title">Rien d’enregistré</string>
+-    <string name="history_empty_body">Les handshakes capturés et les réseaux dont le PIN ou le mot de passe a été récupéré apparaissent ici.</string>
+-    <string name="history_clear">Effacer</string>
+-    <string name="history_clear_confirm">Supprimer tout l’historique ?</string>
+-    <string name="history_clear_body">Seule la liste est supprimée. Les fichiers pcap déjà enregistrés dans le dossier de handshakes ne sont pas effacés.</string>
+-    <string name="history_type_handshake">Handshake</string>
+-    <string name="history_type_credentials">PIN / mot de passe</string>
+-    <string name="history_meta">%1$d trames · %2$d clients</string>
+-    <string name="history_path">Fichier : %1$s</string>
+-    <string name="history_pin">PIN : %1$s</string>
+-    <string name="history_psk">Mot de passe : %1$s</string>
+-    <string name="history_copied">Copié</string>
+-    <string name="history_tab_handshake">Handshake (%1$d)</string>
+-    <string name="history_tab_pixie">PixieDust (%1$d)</string>
+-    <string name="history_empty_pixie_title">Aucun résultat PixieDust</string>
+-    <string name="history_empty_pixie_body">Les réseaux où PixieDust a récupéré un PIN ou le mot de passe apparaissent ici.</string>
+-    <string name="history_clear_pixie_confirm">Supprimer les résultats PixieDust ?</string>
+-</resources>

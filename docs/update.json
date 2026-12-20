@@ -1,0 +1,174 @@
+{
+  "versionCode": 10,
+  "versionName": "1.0.9",
+  "url": "https://github.com/mohadexter/Pixie-Dust-capture-handshake-for-android-without-root/releases/download/v1.0.9/PixieDust-release.apk",
+  "sha256": "636fdf9ef66e31d0a842642c0b84fc0556da4027bf423cf0ecc59f871dec0489",
+  "size": 32099515,
+  "changelog": [
+    {
+      "versionCode": 10,
+      "versionName": "1.0.9",
+      "date": "2026-11-19",
+      "items": [
+        {
+          "type": "new",
+          "en": "RTL8188FTV (0bda:f179) support: full vendor driver port with bundled firmware, monitor mode and channel hopping",
+          "fr": "Prise en charge du RTL8188FTV (0bda:f179) : pilote constructeur complet, firmware embarqué, mode moniteur et saut de canaux"
+        },
+        {
+          "type": "fix",
+          "en": "RTL8187 no longer aborts with 'radio switch reads OFF' on dongles without a physical switch; the pin is sampled, an extra mask is checked, and bring-up continues",
+          "fr": "Le RTL8187 ne s'arrête plus sur « radio switch reads OFF » pour les adaptateurs sans interrupteur physique ; la broche est rééchantillonnée, un masque supplémentaire est vérifié et le démarrage continue"
+        },
+        {
+          "type": "new",
+          "en": "Donation addresses (BTC, ETH, LTC, SOL, TRX) under the Telegram entry in About and Support, with one-tap copy",
+          "fr": "Adresses de don (BTC, ETH, LTC, SOL, TRX) sous l'entrée Telegram dans À propos et Assistance, avec copie en un geste"
+        },
+        {
+          "type": "new",
+          "en": "The support entry now uses the official Telegram logo instead of a generic paper plane",
+          "fr": "L'entrée d'assistance utilise désormais le logo officiel Telegram au lieu d'un avion en papier générique"
+        },
+        {
+          "type": "new",
+          "en": "Telegram support button in About, next to Release notes",
+          "fr": "Bouton d’assistance Telegram dans À propos, à côté des Notes de version"
+        },
+        {
+          "type": "improvement",
+          "en": "Header icons share one ink color; the language row button now reads Change/Modifier instead of a second Language label",
+          "fr": "Les icônes d’en-tête partagent la même couleur ; le bouton de la ligne Langue affiche « Modifier » au lieu d’un second libellé « Langue »"
+        }
+      ]
+    },
+    {
+      "versionCode": 9,
+      "versionName": "1.0.8",
+      "date": "2026-11-18",
+      "items": [
+        {
+          "type": "fix",
+          "en": "RTL8187 bring-up now samples the rfkill GPIO and cross-checks both known masks before reporting the radio as off",
+          "fr": "Le démarrage RTL8187 relit le GPIO rfkill et vérifie les deux masques connus avant de signaler la radio comme éteinte"
+        },
+        {
+          "type": "fix",
+          "en": "Clear English/French guidance when the adapter's hardware radio switch really is off",
+          "fr": "Un message clair en anglais et en français lorsque l'interrupteur radio de l'adaptateur est vraiment éteint"
+        },
+        {
+          "type": "fix",
+          "en": "Removed the remaining Arabic and Darija strings: the interface stays English/French only",
+          "fr": "Suppression des dernières chaînes en arabe et en darija : l'interface reste uniquement en anglais et en français"
+        },
+        {
+          "type": "new",
+          "en": "More router models from public WPS databases are recognised offline; generic labels such as 'Wireless AP' no longer count as a supported model",
+          "fr": "Davantage de modèles de routeurs issus de bases WPS publiques sont reconnus hors ligne ; les libellés génériques comme « Wireless AP » ne comptent plus comme un modèle pris en charge"
+        },
+        {
+          "type": "new",
+          "en": "Update check runs on every app entry when online, quietly and without blocking the app",
+          "fr": "La vérification des mises à jour se fait à chaque ouverture de l'application lorsqu'une connexion est disponible, sans la bloquer"
+        },
+        {
+          "type": "new",
+          "en": "Check for updates moved from About to Settings; the in-app download remains optional",
+          "fr": "La vérification des mises à jour passe de À propos à Réglages ; le téléchargement dans l'application reste facultatif"
+        },
+        {
+          "type": "new",
+          "en": "Telegram support link in the scan screen header",
+          "fr": "Lien de assistance Telegram dans l'en-tête de l'écran de balayage"
+        }
+      ]
+    },
+    {
+      "versionCode": 8,
+      "versionName": "1.0.7",
+      "date": "2026-11-18",
+      "items": [
+        {
+          "type": "new",
+          "en": "Optional in-app updates: Pixie Dust checks once a day and says when a new version exists",
+          "fr": "Mises à jour facultatives : Pixie Dust vérifie une fois par jour et signale les nouvelles versions"
+        },
+        {
+          "type": "new",
+          "en": "Download with SHA-256 and signature verification, then the system installer",
+          "fr": "Téléchargement vérifié par SHA-256 et par signature, puis l'installateur du système"
+        },
+        {
+          "type": "new",
+          "en": "What's new before the update, on the first launch after it, and from About",
+          "fr": "Les nouveautés avant la mise à jour, au premier lancement ensuite, et depuis À propos"
+        },
+        {
+          "type": "new",
+          "en": "Nothing is forced: Later hides the notice until the next release",
+          "fr": "Rien n'est imposé : Plus tard masque l'avis jusqu'à la prochaine version"
+        },
+        {
+          "type": "fix",
+          "en": "The About screen no longer claims there is no INTERNET permission: the network is used only for the update check",
+          "fr": "L'écran À propos ne prétend plus qu'il n'y a pas d'autorisation INTERNET : le réseau sert uniquement à la vérification des mises à jour"
+        }
+      ]
+    },
+    {
+      "versionCode": 7,
+      "versionName": "1.0.6",
+      "date": "2026-11-18",
+      "items": [
+        {
+          "type": "new",
+          "en": "Known routers highlighted: the SSID turns green and a Pixie pill sits next to WPS",
+          "fr": "Routeurs connus mis en évidence : le SSID passe en vert et une pastille Pixie accompagne WPS"
+        },
+        {
+          "type": "new",
+          "en": "History split into Handshake and PixieDust tabs with live counts",
+          "fr": "Historique séparé en deux onglets Handshake et PixieDust avec compteurs"
+        },
+        {
+          "type": "new",
+          "en": "The history button now uses a clock icon instead of a folder",
+          "fr": "Le bouton de l'historique utilise une icône d'horloge au lieu d'un dossier"
+        },
+        {
+          "type": "new",
+          "en": "Handshake storage is the first card in Settings",
+          "fr": "Le stockage des handshakes est la première carte des réglages"
+        }
+      ]
+    },
+    {
+      "versionCode": 6,
+      "versionName": "1.0.5",
+      "date": "2026-11-05",
+      "items": [
+        {
+          "type": "new",
+          "en": "Redesigned network action cards, equal height, 26dp corners",
+          "fr": "Cartes d'action réseau redessinées, hauteur égale, coins de 26 dp"
+        },
+        {
+          "type": "new",
+          "en": "One start/stop button for the handshake capture",
+          "fr": "Un seul bouton démarrer/arrêter pour la capture du handshake"
+        },
+        {
+          "type": "fix",
+          "en": "Warning icon when a capture stops before completing",
+          "fr": "Icône d'avertissement quand une capture s'arrête avant la fin"
+        },
+        {
+          "type": "new",
+          "en": "Success dialog with the file path and an Open file action",
+          "fr": "Dialogue de succès avec le chemin du fichier et une action Ouvrir le fichier"
+        }
+      ]
+    }
+  ]
+}
